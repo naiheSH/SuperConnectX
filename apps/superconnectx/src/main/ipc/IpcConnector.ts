@@ -74,8 +74,12 @@ export default class IpcConnector {
       },
       (sessionId: string, logStr: string, timestamp: string) => {
         if (!this._logger) return
-        const finalLog = this.stateManager.buildLogContent(sessionId, logStr, timestamp)
-        this._logger.appendToConnLog(finalLog, sessionId)
+        // 跟随 GUI 的日志时间戳开关：关闭时不再由日志器补时间戳。
+        // Worker 模式下发送日志可能不带 timestamp，需要时在这里补本地时间。
+        const showTimestamp = this.stateManager.getLogTimestamp(sessionId)
+        const effectiveTimestamp = timestamp || (showTimestamp ? this._logger.getTimeStamp() : '')
+        const finalLog = this.stateManager.buildLogContent(sessionId, logStr, effectiveTimestamp)
+        this._logger.appendToConnLog(finalLog, sessionId, showTimestamp)
       },
       (sessionId: string) => {
         this.stateManager.cleanupOnClose(sessionId)
@@ -144,10 +148,21 @@ export default class IpcConnector {
       return result
     })
 
-    // send-data
-    ipcMain.handle('send-data', async (_, { conn, command }: { conn: any; command: string }) => {
-      return this.routeSend(conn, command)
-    })
+    // send-data（options.raw=true 时原样发送，用于终端模式下的按键字节与控制字符）
+    ipcMain.handle(
+      'send-data',
+      async (_, { conn, command, options }: { conn: any; command: string; options?: { raw?: boolean } }) => {
+        return this.routeSend(conn, command, options)
+      }
+    )
+
+    // resize-terminal：将渲染层终端的可视行列同步给远端 PTY
+    ipcMain.handle(
+      'resize-terminal',
+      async (_, { conn, rows, cols }: { conn: any; rows: number; cols: number }) => {
+        return this.routeResize(conn, rows, cols)
+      }
+    )
 
     // upload-file
     ipcMain.handle('upload-file', async (_, { conn, localFilePath, remoteFileName }: { conn: any; localFilePath: string; remoteFileName: string }) => {
@@ -216,7 +231,8 @@ export default class IpcConnector {
     })
 
     ipcMain.handle('write-to-log', async (_, { sessionId, content }: { sessionId: string; content: string }) => {
-      _logger.appendToConnLog(content, sessionId)
+      const showTimestamp = this.stateManager.getLogTimestamp(String(sessionId))
+      _logger.appendToConnLog(content, sessionId, showTimestamp)
       return { success: true }
     })
 
@@ -249,14 +265,25 @@ export default class IpcConnector {
     return this.directConnector.startConnection(conn, this.workerConnector.buildConnectInfo(conn))
   }
 
-  private routeSend(conn: any, command: string): Promise<object> | object {
+  private routeSend(conn: any, command: string, options?: { raw?: boolean }): Promise<object> | object {
     if (this.workerConnector.shouldUseWorker(conn, this.useWorkerMode)) {
-      return this.workerConnector.sendData(conn, command)
+      return this.workerConnector.sendData(conn, command, options)
     }
     if (conn.connectionType === 'ftp') {
       return this.ftpConnector.sendData(conn, command)
     }
-    return this.directConnector.sendData(conn, command)
+    return this.directConnector.sendData(conn, command, options)
+  }
+
+  /** 终端尺寸同步路由：与建连/发送走同一套 worker / direct 分派规则 */
+  private routeResize(conn: any, rows: number, cols: number): Promise<object> | object {
+    if (this.workerConnector.shouldUseWorker(conn, this.useWorkerMode)) {
+      return this.workerConnector.resizeTerminal(conn, rows, cols)
+    }
+    if (conn.connectionType === 'ftp') {
+      return { success: true, message: 'Resize not supported for FTP' }
+    }
+    return this.directConnector.resizeTerminal(conn, rows, cols)
   }
 
   private routeStop(conn: any): Promise<object> | object {
@@ -412,11 +439,14 @@ export default class IpcConnector {
     // 日志清理设置
     _logger.setMaxLogAgeDays(settings.maxLogAgeDays ?? 0)
     _logger.setMaxLogCount(settings.maxLogCount ?? 0)
+
+    // 日志落盘间隔（0 = 立即写入，默认 10s）
+    _logger.setBatchWriteIntervalMs(settings.logWriteInterval ?? 10 * 1000)
   }
 
   // ============ 对外接口 ============
 
-  applySettings(settings: { logSplit?: boolean; logSplitSize?: number; enableLogStorage?: boolean; logPath?: string; logFileName?: string; maxLogAgeDays?: number; maxLogCount?: number }): void {
+  applySettings(settings: { logSplit?: boolean; logSplitSize?: number; enableLogStorage?: boolean; logPath?: string; logFileName?: string; maxLogAgeDays?: number; maxLogCount?: number; logWriteInterval?: number }): void {
     if ((settings.logSplit !== undefined || settings.logSplitSize !== undefined) && this._logger) {
       if (settings.logSplit !== undefined) this.logSplitEnabled = settings.logSplit
       if (settings.logSplitSize !== undefined) this.logSplitSize = settings.logSplitSize
@@ -436,6 +466,9 @@ export default class IpcConnector {
     }
     if (settings.maxLogCount !== undefined && this._logger) {
       this._logger.setMaxLogCount(settings.maxLogCount)
+    }
+    if (settings.logWriteInterval !== undefined && this._logger) {
+      this._logger.setBatchWriteIntervalMs(settings.logWriteInterval)
     }
   }
 

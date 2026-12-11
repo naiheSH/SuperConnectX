@@ -2,7 +2,7 @@
   <el-dialog
     v-model="visible"
     :title="dialogTitle"
-    width="460px"
+    width="520px"
     :close-on-click-modal="false"
     :close-on-press-escape="false"
     @close="handleClose"
@@ -28,12 +28,6 @@
         <p class="status-text">{{ t('update.newVersionAvailable', { version: updateInfo?.version }) }}</p>
         <p class="status-subtext">{{ t('update.currentVersion', { version: currentVersion }) }} → <strong>{{ updateInfo?.version }}</strong></p>
         <p v-if="updateInfo?.releaseDate" class="status-subtext release-date">{{ t('update.releaseDate') }}: {{ formatDate(updateInfo.releaseDate) }}</p>
-
-        <!-- 更新日志 -->
-        <div v-if="updateInfo?.releaseNotes" class="release-notes">
-          <div class="release-notes-title">{{ t('update.releaseNotes') }}</div>
-          <div class="release-notes-content" v-html="formatReleaseNotes(updateInfo.releaseNotes)"></div>
-        </div>
       </div>
 
       <!-- 下载进度 -->
@@ -67,6 +61,12 @@
         <el-icon class="status-icon error" :size="40"><CircleClose /></el-icon>
         <p class="status-text">{{ t('update.error') }}</p>
         <p class="status-subtext">{{ errorMessage }}</p>
+      </div>
+
+      <!-- 更新日志：发现新版本与已是最新版本共用，展示的都是最新版本的更新说明 -->
+      <div v-if="showReleaseNotes" class="release-notes">
+        <div class="release-notes-title">{{ releaseNotesTitle }}</div>
+        <div class="release-notes-content" v-html="formatReleaseNotes(updateInfo?.releaseNotes || '')"></div>
       </div>
     </div>
 
@@ -178,6 +178,18 @@ const canClose = computed(() =>
   status.value === 'check-error'
 )
 
+// 已是最新版本时同样展示最新版本的更新说明（即当前版本的更新内容）
+const showReleaseNotes = computed(() =>
+  (status.value === 'update-available' || status.value === 'update-not-available') &&
+  !!updateInfo.value?.releaseNotes
+)
+
+const releaseNotesTitle = computed(() =>
+  status.value === 'update-not-available'
+    ? t('update.currentVersionNotes')
+    : t('update.releaseNotes')
+)
+
 const formatReleaseNotes = (notes: string): string => {
   // 检查是否已经是 HTML 内容
   if (/<[a-zA-Z]/.test(notes)) {
@@ -265,6 +277,9 @@ const handleRecheck = () => {
 }
 
 const handleStartDownload = () => {
+  // 兜底：从“缓存更新信息”路径打开时 open() 曾提前 return，若不在此处注册监听，
+  // 后续 download-progress / update-downloaded 事件全部收不到（表现为进度条停在 0）
+  ensureListener()
   status.value = 'download-progress'
   progressInfo.value = { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 }
   window.updateApi.startDownload()
@@ -304,6 +319,10 @@ const open = async () => {
   progressInfo.value = null
   errorMessage.value = ''
 
+  // 先注册监听：后台检测到新版本时会带缓存信息直接进入「发现新版本」，
+  // 该路径不会触发 checkForUpdates，若不在此处注册将收不到下载进度/完成事件
+  ensureListener()
+
   // 获取当前版本
   try {
     currentVersion.value = await window.windowApi.getAppVersion()
@@ -314,16 +333,24 @@ const open = async () => {
   // 检查是否有缓存的更新信息
   const cached = await window.updateApi.getCachedUpdateInfo()
   if (cached && cached.version) {
-    status.value = 'update-available'
     updateInfo.value = cached
+    if (cached.downloaded) {
+      // 安装包已下载完成：直接进入「下载完成，重启安装」，
+      // 否则会退回「开始更新」，点一下又会重新下载一遍
+      status.value = 'update-downloaded'
+    } else if (cached.downloading) {
+      // 下载仍在进行（此前关闭了对话框）：恢复进度界面并接着显示，
+      // 否则会显示「开始更新」，用户再点一次就会重复下载
+      status.value = 'download-progress'
+      progressInfo.value = cached.progress || { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0 }
+    } else {
+      status.value = 'update-available'
+    }
     return
   }
 
   status.value = 'checking'
   updateInfo.value = null
-
-  // 注册更新状态监听
-  ensureListener()
 
   // 触发检查
   try {
@@ -403,7 +430,7 @@ defineExpose({ open })
   border-radius: 6px;
   padding: 10px;
   text-align: left;
-  max-height: 200px;
+  max-height: 280px;
   overflow-y: auto;
 }
 
